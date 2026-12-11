@@ -1,0 +1,112 @@
+# The $1 social donation — Gmail + PayPal
+
+This project sends individual one-time emails through Gmail, records visits to each recipient's unique YES button, and records completed PayPal checkout payments.
+
+## Important before sending
+
+- Use only addresses for which you have a valid, documented permission/consent basis.
+- The CSV must include `email`, `consent`, `consent_date`, and `consent_source`. Only `consent=yes` rows with a real date in `YYYY-MM-DD` format and a source are eligible.
+- A personal Gmail account is limited to 500 messages in a rolling 24-hour period. The default project cap is 400 to leave room for normal email. Do not use extra accounts or other workarounds to evade provider limits.
+- A real campaign requires this FastAPI app to be available at a public HTTPS address with persistent storage. `127.0.0.1` works only on your computer and cannot receive button clicks or PayPal callbacks from other people.
+- `send_campaign.py` and `app.py` both use the same Neon PostgreSQL database through `DATABASE_URL`. Configure the exact same database connection string locally and in Render. Never commit that secret to GitHub.
+- PayPal production API access requires a PayPal Business account. Start with Sandbox credentials; do not put Live credentials in the app until the whole flow has been tested.
+- The dashboard reports clicks as visits to the tracked link. Email security scanners may pre-open links, so clicks are not proof that a human read the message.
+- There is no unsubscribe link in this one-time email. The copy says no follow-up emails will be sent and includes a reply-to contact. Review the rules that apply to the countries of your recipients before sending.
+
+## 1. Install
+
+Python 3.10 or newer is recommended.
+
+```bash
+python -m venv .venv
+# Windows PowerShell:
+.venv\Scripts\Activate.ps1
+# macOS/Linux:
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+## 2. Configure the shared Neon database
+
+1. Copy `.env.example` to `.env` in your local project folder.
+2. Create a PostgreSQL project in Neon and copy its connection string from **Connect**. Use the pooled connection string.
+3. In your local `.env` file, set `DATABASE_URL` to that connection string.
+4. In Render, add an environment variable named `DATABASE_URL` with the exact same value.
+5. Do not commit `.env` or the connection string to GitHub. The application creates its tables automatically when it starts.
+6. The local sender and deployed web app now share recipient tokens and payment records through Neon. The previous SQLite database is not automatically imported; do not rely on old local SQLite records.
+
+## 3. Configure Gmail
+
+1. Enable 2-Step Verification on your Google account.
+2. Create an App Password in your Google Account security settings. Google says App Passwords require 2-Step Verification and may not be available for some account types.
+3. In the `.env` file you created above, fill in `GMAIL_ADDRESS`, `GMAIL_APP_PASSWORD`, `SENDER_NAME`, and `REPLY_TO`.
+4. Never share `.env`, your app password, or PayPal secret. Do not commit `.env` to Git.
+
+## 4. Configure PayPal Sandbox
+
+1. Sign in to the PayPal Developer Dashboard.
+2. Create/select a Sandbox REST app and copy its Client ID and Secret into `.env`.
+3. Keep `PAYPAL_MODE=sandbox` for tests.
+4. After deploying the app on HTTPS, create a webhook for `PAYMENT.CAPTURE.COMPLETED` pointing to `https://YOUR-DOMAIN/paypal/webhook` and put its webhook ID in `PAYPAL_WEBHOOK_ID`.
+5. The app also confirms payments by capturing the order after PayPal redirects back. The webhook is a second confirmation path.
+6. PayPal says a Business account is needed to go live and to test integrations outside the United States. Check your South African account's eligibility before planning a live launch.
+
+## 5. Prepare the CSV
+
+Copy `recipients.example.csv` to `recipients.csv`. Replace the sample rows with your real contacts and truthful consent records. `consent_source` should say how permission was obtained (for example, an opt-in form or a direct request). Do not invent dates or sources.
+
+## 6. Run the web app
+
+```bash
+uvicorn app:app --reload
+```
+
+Open `http://127.0.0.1:8000/health`; it should return `{"status":"ok"}`. The payment route needs working PayPal Sandbox credentials. To test it, first deploy to a public HTTPS host or use a secure temporary HTTPS tunnel and configure the same public URL as `BASE_URL`.
+
+## 7. Test Gmail and preview the campaign
+
+Send a test email only to your own address:
+
+```bash
+python send_campaign.py --test-to you@example.com
+```
+
+The preview's button points to an intentionally non-functional `TEST-LINK-DO-NOT-PAY` route. It is only for checking the email layout and Gmail delivery.
+
+Check the actual recipient list without sending:
+
+```bash
+python send_campaign.py --csv recipients.csv
+```
+
+Before sending to real recipients, deploy the app on HTTPS, set `BASE_URL` to that public URL, configure PayPal Live API credentials, verify the account can accept live payments, and test the full flow. The sender deliberately refuses a real send if the URL is localhost, PayPal credentials are missing, or PayPal is still in Sandbox mode.
+
+Send the campaign only after those checks:
+
+```bash
+python send_campaign.py --csv recipients.csv --send
+```
+
+For a test-only CSV containing only your own test address, Sandbox sending can be enabled explicitly:
+
+```bash
+python send_campaign.py --csv sandbox-test-recipients.csv --limit 1 --send --allow-sandbox
+```
+
+Optional per-run cap:
+
+```bash
+python send_campaign.py --csv recipients.csv --limit 25 --send
+```
+
+The database records sent timestamps so rerunning the script will not resend messages already marked as sent. If a connection drops after Gmail accepted a message but before the database update, check Sent mail before manually retrying that recipient.
+
+## 8. Dashboard
+
+Open `https://YOUR-DOMAIN/stats` and sign in using `ADMIN_USERNAME` and `ADMIN_PASSWORD` from `.env`.
+
+The dashboard shows messages marked sent, YES-link visits, unique clickers, verified completed payments, conversion, gross amount, and PayPal fees when returned by PayPal. The displayed net is before exchange-rate conversion or any bank withdrawal fees.
+
+## 9. Privacy and data
+
+The PostgreSQL database contains email addresses, consent metadata, unique payment tokens, click events, and payment records. Keep it private, restrict server access, and delete records when you no longer need them. Do not publish the database or dashboard credentials.
