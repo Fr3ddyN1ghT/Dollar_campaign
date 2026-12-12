@@ -253,8 +253,9 @@ def dashboard(_: str = Depends(require_admin)):
     return HTMLResponse(f"""<!doctype html><html><head><meta name='viewport' content='width=device-width'>
     <title>Campaign statistics</title></head><body style='font-family:Arial,sans-serif;max-width:760px;margin:40px auto;padding:20px'>
     <h1>$1 donation — campaign statistics</h1>
-    <p><b>Emails sent:</b> {data['sent']}</p>
-    <p><b>Email send status:</b> pending {data['email_status_counts']['pending']} · sending {data['email_status_counts']['sending']} · sent {data['email_status_counts']['sent']} · failed {data['email_status_counts']['failed']} · uncertain {data['email_status_counts']['unknown']} · simulated {data['email_status_counts']['simulated']}</p>
+    <p><b>Messages accepted by Gmail:</b> {data['sent']}</p>
+    <p><b>Email send status:</b> pending {data['email_status_counts']['pending']} · sending {data['email_status_counts']['sending']} · accepted by Gmail {data['email_status_counts']['sent']} · failed {data['email_status_counts']['failed']} · uncertain {data['email_status_counts']['unknown']} · bounced {data['email_status_counts']['bounced']} · deferred {data['email_status_counts']['deferred']} · simulated {data['email_status_counts']['simulated']}</p>
+    <p><b>Bounce mailbox events:</b> permanent bounces {data['bounce_event_counts']['bounced']} · temporary deferrals {data['bounce_event_counts']['deferred']} · other failures {data['bounce_event_counts']['failed']} · unmatched reports {data['bounce_event_counts']['unmatched']} · ignored {data['bounce_event_counts']['ignored']}</p>
     <p><b>YES-link visits:</b> {data['clicks']} ({data['unique_clickers']} unique recipients)</p>
     <p><b>Verified payments:</b> {data['payments']}</p>
     <p><b>Click-to-payment conversion:</b> {rate:.1f}%</p>

@@ -90,6 +90,30 @@ def init_db() -> None:
         )
         """,
         "CREATE INDEX IF NOT EXISTS idx_email_send_attempts_recipient ON email_send_attempts(recipient_id, started_at)",
+        """
+        CREATE TABLE IF NOT EXISTS bounce_events (
+            id BIGSERIAL PRIMARY KEY,
+            mailbox_folder TEXT NOT NULL,
+            mailbox_uidvalidity TEXT NOT NULL,
+            mailbox_uid TEXT NOT NULL,
+            recipient_email TEXT,
+            classification TEXT NOT NULL CHECK (classification IN ('bounced', 'deferred', 'failed', 'unmatched', 'ignored')),
+            action TEXT,
+            diagnostic TEXT,
+            original_message_id TEXT,
+            processed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (mailbox_folder, mailbox_uidvalidity, mailbox_uid)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS bounce_mailbox_state (
+            mailbox_folder TEXT NOT NULL,
+            mailbox_uidvalidity TEXT NOT NULL,
+            last_scanned_uid BIGINT NOT NULL DEFAULT 0,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (mailbox_folder, mailbox_uidvalidity)
+        )
+        """,
         "CREATE INDEX IF NOT EXISTS idx_recipients_send_status ON recipients(email_send_status)",
         """
         CREATE TABLE IF NOT EXISTS clicks (
@@ -206,13 +230,19 @@ def get_recipient_send_states(emails: list[str]) -> dict[str, dict[str, Any]]:
             "unknown": False,
             "failed": False,
             "simulated": False,
+            "bounced": False,
+            "deferred": False,
         })
         status = row["email_send_status"] or "pending"
-        state["sent"] = state["sent"] or row["email_sent_at"] is not None or status == "sent"
+        state["sent"] = state["sent"] or status == "sent" or (
+            row["email_sent_at"] is not None and status not in {"bounced", "deferred", "failed"}
+        )
         state["sending"] = state["sending"] or status == "sending"
         state["unknown"] = state["unknown"] or status == "unknown"
         state["failed"] = state["failed"] or status == "failed"
         state["simulated"] = state["simulated"] or status == "simulated"
+        state["bounced"] = state["bounced"] or status == "bounced"
+        state["deferred"] = state["deferred"] or status == "deferred"
     return result
 
 
@@ -310,9 +340,12 @@ def finish_email_send(
     error_message: str | None = None,
 ) -> None:
     """Record a terminal result. 'unknown' is blocked from automatic retries."""
-    if status not in {"sent", "failed", "unknown"}:
+    if status not in {"sent", "failed", "unknown", "bounced", "deferred"}:
         raise ValueError("Invalid terminal email-send status.")
 
+    # The attempts table keeps its original constrained vocabulary; transient
+    # and permanent delivery outcomes are represented on the recipient row.
+    attempt_status = status if status in {"sent", "failed", "unknown"} else "failed"
     with connect() as db:
         if status == "sent":
             db.execute(
@@ -343,8 +376,84 @@ def finish_email_send(
             SET status = %s, error_message = %s, completed_at = CURRENT_TIMESTAMP
             WHERE id = %s AND recipient_id = %s
             """,
-            (status, (error_message or None)[:500] if error_message else None, attempt_id, recipient_id),
+            (attempt_status, (error_message or None)[:500] if error_message else None, attempt_id, recipient_id),
         )
+
+
+
+def record_bounce_event(
+    *, mailbox_folder: str, mailbox_uidvalidity: str, mailbox_uid: str,
+    recipient_email: str | None, classification: str,
+    action: str | None = None, diagnostic: str | None = None,
+    original_message_id: str | None = None,
+) -> bool:
+    """Persist one mailbox event once and suppress known permanent bounces."""
+    if classification not in {"bounced", "deferred", "failed", "unmatched", "ignored"}:
+        raise ValueError("Invalid bounce classification.")
+    normalized = recipient_email.strip().lower() if recipient_email else None
+    with connect() as db:
+        inserted = db.execute(
+            """
+            INSERT INTO bounce_events
+                (mailbox_folder, mailbox_uidvalidity, mailbox_uid, recipient_email,
+                 classification, action, diagnostic, original_message_id)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (mailbox_folder, mailbox_uidvalidity, mailbox_uid) DO NOTHING
+            RETURNING id
+            """,
+            (mailbox_folder, mailbox_uidvalidity, mailbox_uid, normalized, classification,
+             (action or "")[:40] or None, (diagnostic or "")[:1000] or None,
+             (original_message_id or "")[:500] or None),
+        ).fetchone()
+        if not inserted:
+            return False
+        if normalized and classification in {"bounced", "deferred", "failed"}:
+            # Only update a known recipient; never create a recipient from a bounce.
+            db.execute(
+                """
+                UPDATE recipients
+                SET email_send_status = %s, last_error = %s,
+                    email_send_started_at = NULL
+                WHERE LOWER(email) = %s
+                  AND email_send_status <> 'simulated'
+                  AND (email_send_status <> 'bounced' OR %s = 'bounced')
+                """,
+                (classification, (diagnostic or action or classification)[:500], normalized, classification),
+            )
+        return True
+
+
+def get_bounce_mailbox_cursor(mailbox_folder: str, mailbox_uidvalidity: str) -> int:
+    with connect() as db:
+        row = db.execute(
+            "SELECT last_scanned_uid FROM bounce_mailbox_state WHERE mailbox_folder = %s AND mailbox_uidvalidity = %s",
+            (mailbox_folder, mailbox_uidvalidity),
+        ).fetchone()
+    return int(row["last_scanned_uid"]) if row else 0
+
+
+def advance_bounce_mailbox_cursor(mailbox_folder: str, mailbox_uidvalidity: str, uid: int) -> None:
+    with connect() as db:
+        db.execute(
+            """
+            INSERT INTO bounce_mailbox_state (mailbox_folder, mailbox_uidvalidity, last_scanned_uid)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (mailbox_folder, mailbox_uidvalidity) DO UPDATE SET
+                last_scanned_uid = GREATEST(bounce_mailbox_state.last_scanned_uid, EXCLUDED.last_scanned_uid),
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (mailbox_folder, mailbox_uidvalidity, uid),
+        )
+
+
+def bounce_event_stats() -> dict[str, int]:
+    with connect() as db:
+        rows = db.execute(
+            "SELECT classification, COUNT(*) AS value FROM bounce_events GROUP BY classification"
+        ).fetchall()
+    result = {name: 0 for name in ("bounced", "deferred", "failed", "unmatched", "ignored")}
+    result.update({row["classification"]: row["value"] for row in rows})
+    return result
 
 
 def recipient_has_paid(recipient_id: int) -> bool:
@@ -438,7 +547,7 @@ def stats() -> dict[str, Any]:
         ).fetchall()
         email_status_counts = {
             status: 0
-            for status in ("pending", "sending", "sent", "failed", "unknown", "simulated")
+            for status in ("pending", "sending", "sent", "failed", "unknown", "simulated", "bounced", "deferred")
         }
         for row in status_rows:
             email_status_counts[row["email_send_status"] or "pending"] = row["value"]
@@ -456,6 +565,7 @@ def stats() -> dict[str, Any]:
         return {
             "sent": sent,
             "email_status_counts": email_status_counts,
+            "bounce_event_counts": bounce_event_stats(),
             "clicks": click_count,
             "unique_clickers": unique_clickers,
             "payments": payment_count,

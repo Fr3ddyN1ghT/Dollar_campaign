@@ -25,6 +25,7 @@ from campaign_db import (
     simulate_email_sent,
     upsert_recipient,
 )
+from bounce_mailbox import check_gmail_bounces
 
 load_dotenv()
 
@@ -134,6 +135,23 @@ def send_one(server: smtplib.SMTP, to_address: str, payment_url: str) -> dict:
     return server.send_message(make_message(to_address, payment_url))
 
 
+def classify_smtp_refusals(refused: dict) -> str:
+    """Classify explicit SMTP recipient refusals by their 4xx/5xx reply codes."""
+    codes = []
+    for response in refused.values():
+        try:
+            codes.append(int(response[0]))
+        except (TypeError, ValueError, IndexError):
+            continue
+    if codes and all(code in {550, 551, 553} for code in codes):
+        return "bounced"
+    if codes and all(500 <= code < 600 for code in codes):
+        return "failed"
+    if codes and all(400 <= code < 500 for code in codes):
+        return "deferred"
+    return "failed"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="One-time $1 donation email campaign")
     parser.add_argument("--csv", default="recipients.csv", help="CSV input file")
@@ -146,12 +164,29 @@ def main() -> int:
         metavar="EMAIL",
         help="Mark one eligible CSV address as mock-sent in Neon; no email is sent",
     )
+    parser.add_argument(
+        "--check-bounces", action="store_true",
+        help="Check unread Gmail delivery-status reports and update Neon; sends no email",
+    )
     args = parser.parse_args()
 
-    if args.simulate_sent and (args.send or args.test_to):
-        parser.error("--simulate-sent cannot be combined with --send or --test-to.")
+    if args.simulate_sent and (args.send or args.test_to or args.check_bounces):
+        parser.error("--simulate-sent cannot be combined with --send, --test-to or --check-bounces.")
+    if args.check_bounces and (args.send or args.test_to):
+        parser.error("--check-bounces cannot be combined with --send or --test-to.")
 
     init_db()
+    if args.check_bounces:
+        try:
+            result = check_gmail_bounces()
+        except Exception as exc:
+            print(f"Bounce check failed: {exc}", file=sys.stderr)
+            return 1
+        print("Gmail bounce check complete. No campaign emails were sent.")
+        for key, value in result.items():
+            print(f"{key.replace('_', ' ').capitalize()}: {value}")
+        print("Permanent bounces are blocked from future campaign runs; temporary deferrals are held for review.")
+        return 0
 
     if args.test_to:
         if not GMAIL_ADDRESS or not GMAIL_APP_PASSWORD:
@@ -214,6 +249,8 @@ def main() -> int:
     blocked_unknown = 0
     blocked_failed = 0
     blocked_simulated = 0
+    blocked_bounced = 0
+    blocked_deferred = 0
 
     for row in rows:
         state = existing.get(row["email"])
@@ -229,6 +266,10 @@ def main() -> int:
             blocked_failed += 1
         elif state["simulated"]:
             blocked_simulated += 1
+        elif state.get("bounced"):
+            blocked_bounced += 1
+        elif state.get("deferred"):
+            blocked_deferred += 1
         else:
             eligible_rows.append(row)
 
@@ -244,6 +285,8 @@ def main() -> int:
     print(f"Uncertain delivery — manual review required (will skip): {blocked_unknown}")
     print(f"Previously failed — manual review required (will skip): {blocked_failed}")
     print(f"Previously simulated (will skip): {blocked_simulated}")
+    print(f"Permanently bounced (will skip): {blocked_bounced}")
+    print(f"Temporarily deferred — manual review (will skip): {blocked_deferred}")
     print(f"Eligible in this run after the daily cap: {len(eligible_rows)}")
     print(f"Successfully sent in previous rolling 24 hours: {already_sent_24h}")
     if not args.send:
@@ -303,18 +346,22 @@ def main() -> int:
                     refused = send_one(server, address, payment_url)
                     if refused:
                         details = str(refused)[:500]
-                        finish_email_send(recipient_id, attempt_id, "failed", details)
-                        failed_count += 1
-                        print(f"FAILED {address}: SMTP refused the recipient: {details}", file=sys.stderr)
+                        delivery_status = classify_smtp_refusals(refused)
+                        finish_email_send(recipient_id, attempt_id, delivery_status, details)
+                        print(f"{delivery_status.upper()} {address}: SMTP recipient refusal: {details}", file=sys.stderr)
+                        if delivery_status == "failed":
+                            failed_count += 1
                     else:
                         finish_email_send(recipient_id, attempt_id, "sent")
                         sent_count += 1
-                        print(f"SENT {address}")
+                        print(f"ACCEPTED BY GMAIL {address}")
                 except smtplib.SMTPRecipientsRefused as exc:
                     details = str(exc)[:500]
-                    finish_email_send(recipient_id, attempt_id, "failed", details)
-                    failed_count += 1
-                    print(f"FAILED {address}: {details}", file=sys.stderr)
+                    delivery_status = classify_smtp_refusals(exc.recipients)
+                    finish_email_send(recipient_id, attempt_id, delivery_status, details)
+                    print(f"{delivery_status.upper()} {address}: {details}", file=sys.stderr)
+                    if delivery_status == "failed":
+                        failed_count += 1
                 except (smtplib.SMTPException, OSError) as exc:
                     # A dropped connection can happen after the server accepted
                     # the message. Mark it unknown and block automatic retries.

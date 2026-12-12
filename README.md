@@ -122,19 +122,58 @@ The database stores an `email_send_status` for each recipient:
 - `pending`: not yet sent; eligible for processing when the CSV contains valid consent records.
 - `sending`: claimed by a running sender process; a second process cannot claim the same record.
 - `sent`: Gmail accepted the message and the database recorded its send time; future runs skip it.
-- `failed`: SMTP definitively refused the recipient; future runs skip it pending review.
+- `failed`: a definite refusal or delivery failure that is not confidently classified as an invalid mailbox; future runs skip it pending review.
+- `bounced`: a mailbox-specific permanent rejection; future runs skip it.
+- `deferred`: a temporary recipient or delivery rejection; future runs skip it pending manual review.
 - `unknown`: the connection failed at a point where delivery may already have happened; future runs skip it until Gmail Sent is checked manually.
 - `simulated`: a developer/test-only mock marker; no email was sent, it is excluded from real-send totals and daily caps, and future runs skip it.
 
 Every actual send attempt is recorded in `email_send_attempts`. If the computer or script stops while a recipient is marked `sending`, the record remains blocked rather than risking an accidental duplicate. Check Gmail Sent and the attempt record before making any manual database correction. A connection failure after Gmail accepts a message cannot be made exactly-once by SMTP and PostgreSQL alone, so the script deliberately treats uncertain results conservatively.
 
-The first run after this update automatically adds the new columns and `email_send_attempts` table to the PostgreSQL database. This is a schema migration; it does not send emails. Existing `email_sent_at` values are migrated to `sent`, and older rows with an error but no sent timestamp are marked `unknown` for manual review.
+The first run after the send-history update automatically adds the new columns and `email_send_attempts` table to the PostgreSQL database. The bounce update adds the `bounce_events` table automatically. This is a schema migration; it does not send emails. Existing `email_sent_at` values are migrated to `sent`, and older rows with an error but no sent timestamp are marked `unknown` for manual review.
+
+
+## 7A. Bounce and delivery-failure tracking
+
+The sender records explicit SMTP recipient refusals separately:
+
+- Common mailbox-specific `550`, `551`, and `553` recipient refusals are marked `bounced` and skipped by future runs.
+- Other `5xx` refusals are marked `failed` for manual review because they may indicate policy/content rejection rather than an invalid mailbox.
+- `4xx` recipient refusals are marked `deferred` (temporary rejection) and held for manual review; they are not automatically retried.
+- Other definite SMTP refusals remain `failed`.
+- A connection drop after message submission remains `unknown`, because the server may already have accepted the email.
+
+Gmail can also send a later Delivery Status Notification (DSN) to the sending mailbox after SMTP initially accepted the message. To process these reports, keep the same Gmail account configured in `GMAIL_ADDRESS` and `GMAIL_APP_PASSWORD`, make sure IMAP access is available for that account, then run:
+
+```bash
+python send_campaign.py --check-bounces
+```
+
+This command scans new Gmail mailbox UIDs in the configured folder, including messages already marked read; it does not send campaign messages or change inbox read/unread flags. It stores a scan cursor and processed report UIDs in Neon so the same report is not applied twice. Recognized `5.1.x` address failures mark the matching known recipient as `bounced`; other permanent `5.x.x` failures are marked `failed` for review. Temporary `4.x.x` reports mark it `deferred`. Ordinary emails are left untouched. Unparseable or unmatched reports are counted for manual review and do not change a recipient's send state.
+
+Optional settings in `.env`:
+
+```dotenv
+BOUNCE_IMAP_USER=your-sending-address@gmail.com
+BOUNCE_IMAP_PASSWORD=your-google-app-password
+BOUNCE_IMAP_FOLDER=INBOX
+```
+
+If the optional variables are omitted, the checker uses `GMAIL_ADDRESS` and `GMAIL_APP_PASSWORD`. Use a Google App Password, never your normal Google account password. If Google blocks IMAP sign-in, check the account's available IMAP settings/security options rather than trying to bypass them.
+
+After checking bounces, run a dry run to see the new counts:
+
+```bash
+python send_campaign.py --csv recipients.csv
+```
+
+A `bounced` address is permanently suppressed unless you independently confirm the address was corrected and deliberately update its record. A `deferred` address is not automatically retried; review the diagnostic and provider status first. A `sent` status means Gmail accepted the message for processing, not that the recipient's inbox received it. Gmail SMTP does not provide a reliable per-message delivered/read confirmation. The mailbox checker only handles standard RFC 3464 DSNs; some providers send non-standard notices that may require manual review.
 
 ## 8. Dashboard
 
 Open `https://YOUR-DOMAIN/stats` and sign in using `ADMIN_USERNAME` and `ADMIN_PASSWORD` from `.env`.
 
-The dashboard shows messages marked sent, the counts currently pending/sending/failed/uncertain, YES-link visits, unique clickers, verified completed payments, conversion, gross amount, and PayPal fees when returned by PayPal. The displayed net is before exchange-rate conversion or any bank withdrawal fees.
+The dashboard shows messages accepted by Gmail, pending/sending/failed/uncertain/bounced/deferred/simulated counts, processed bounce-report counts, YES-link visits, unique clickers, verified completed payments, conversion, gross amount, and PayPal fees when returned by PayPal. The displayed net is before exchange-rate conversion or any bank withdrawal fees.
 
 ## 9. Privacy and data
 
