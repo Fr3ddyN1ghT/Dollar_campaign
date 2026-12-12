@@ -63,6 +63,10 @@ def init_db() -> None:
         ADD COLUMN IF NOT EXISTS email_send_attempt_count INTEGER NOT NULL DEFAULT 0
         """,
         """
+        ALTER TABLE recipients
+        ADD COLUMN IF NOT EXISTS email_send_simulated_at TIMESTAMPTZ
+        """,
+        """
         UPDATE recipients
         SET email_send_status = 'sent'
         WHERE email_sent_at IS NOT NULL AND email_send_status <> 'sent'
@@ -182,7 +186,8 @@ def get_recipient_send_states(emails: list[str]) -> dict[str, dict[str, Any]]:
     with connect() as db:
         rows = db.execute(
             """
-            SELECT id, email, payment_token, email_sent_at, email_send_status
+            SELECT id, email, payment_token, email_sent_at, email_send_status,
+                   email_send_simulated_at
             FROM recipients
             WHERE LOWER(email) = ANY(%s)
             ORDER BY id
@@ -200,13 +205,72 @@ def get_recipient_send_states(emails: list[str]) -> dict[str, dict[str, Any]]:
             "sending": False,
             "unknown": False,
             "failed": False,
+            "simulated": False,
         })
         status = row["email_send_status"] or "pending"
         state["sent"] = state["sent"] or row["email_sent_at"] is not None or status == "sent"
         state["sending"] = state["sending"] or status == "sending"
         state["unknown"] = state["unknown"] or status == "unknown"
         state["failed"] = state["failed"] or status == "failed"
+        state["simulated"] = state["simulated"] or status == "simulated"
     return result
+
+
+def simulate_email_sent(
+    email: str, consent_date: str, consent_source: str
+) -> dict[str, Any]:
+    """Mark one CSV recipient as mock-sent, without contacting an email server.
+
+    This deliberately uses a separate 'simulated' state and timestamp. It does
+    not set email_sent_at and therefore does not count as a real send or use the
+    rolling 24-hour sending allowance. Existing send/blocked states are never
+    overwritten.
+    """
+    normalized_email = email.strip().lower()
+    if not normalized_email:
+        raise ValueError("A non-empty email address is required.")
+
+    with connect() as db:
+        # Serialize simulations for the same normalized address.
+        db.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (normalized_email,))
+        row = db.execute(
+            "SELECT * FROM recipients WHERE LOWER(email) = %s ORDER BY id LIMIT 1 FOR UPDATE",
+            (normalized_email,),
+        ).fetchone()
+
+        if row is None:
+            token = secrets.token_urlsafe(32)
+            row = db.execute(
+                """
+                INSERT INTO recipients
+                    (email, consent, consent_date, consent_source, payment_token,
+                     email_send_status, email_send_simulated_at)
+                VALUES (%s, 1, %s, %s, %s, 'simulated', CURRENT_TIMESTAMP)
+                RETURNING *
+                """,
+                (normalized_email, consent_date, consent_source, token),
+            ).fetchone()
+            return {"email": normalized_email, "status": "simulated", "changed": True}
+
+        status = row["email_send_status"] or "pending"
+        if status == "pending" and row["email_sent_at"] is None:
+            db.execute(
+                """
+                UPDATE recipients
+                SET consent = 1,
+                    consent_date = %s,
+                    consent_source = %s,
+                    email_send_status = 'simulated',
+                    email_send_simulated_at = CURRENT_TIMESTAMP
+                WHERE id = %s
+                """,
+                (consent_date, consent_source, row["id"]),
+            )
+            return {"email": normalized_email, "status": "simulated", "changed": True}
+
+        # Idempotent re-run: preserve an existing simulated marker, and never
+        # overwrite a genuine send, in-progress send, failure, or unknown state.
+        return {"email": normalized_email, "status": status, "changed": False}
 
 
 def claim_email_send(recipient_id: int) -> int | None:
@@ -373,7 +437,8 @@ def stats() -> dict[str, Any]:
             "SELECT email_send_status, COUNT(*) AS value FROM recipients GROUP BY email_send_status"
         ).fetchall()
         email_status_counts = {
-            status: 0 for status in ("pending", "sending", "sent", "failed", "unknown")
+            status: 0
+            for status in ("pending", "sending", "sent", "failed", "unknown", "simulated")
         }
         for row in status_rows:
             email_status_counts[row["email_send_status"] or "pending"] = row["value"]

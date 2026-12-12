@@ -254,7 +254,7 @@ def dashboard(_: str = Depends(require_admin)):
     <title>Campaign statistics</title></head><body style='font-family:Arial,sans-serif;max-width:760px;margin:40px auto;padding:20px'>
     <h1>$1 donation — campaign statistics</h1>
     <p><b>Emails sent:</b> {data['sent']}</p>
-    <p><b>Email send status:</b> pending {data['email_status_counts']['pending']} · sending {data['email_status_counts']['sending']} · failed {data['email_status_counts']['failed']} · uncertain {data['email_status_counts']['unknown']}</p>
+    <p><b>Email send status:</b> pending {data['email_status_counts']['pending']} · sending {data['email_status_counts']['sending']} · sent {data['email_status_counts']['sent']} · failed {data['email_status_counts']['failed']} · uncertain {data['email_status_counts']['unknown']} · simulated {data['email_status_counts']['simulated']}</p>
     <p><b>YES-link visits:</b> {data['clicks']} ({data['unique_clickers']} unique recipients)</p>
     <p><b>Verified payments:</b> {data['payments']}</p>
     <p><b>Click-to-payment conversion:</b> {rate:.1f}%</p>

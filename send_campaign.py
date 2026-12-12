@@ -22,6 +22,7 @@ from campaign_db import (
     finish_email_send,
     get_recipient_send_states,
     init_db,
+    simulate_email_sent,
     upsert_recipient,
 )
 
@@ -140,7 +141,15 @@ def main() -> int:
     parser.add_argument("--limit", type=int, default=None, help="Maximum messages for this run")
     parser.add_argument("--test-to", help="Send one preview email only to your own address")
     parser.add_argument("--allow-sandbox", action="store_true", help="Allow --send while PAYPAL_MODE=sandbox (testing only; use a test-only CSV)")
+    parser.add_argument(
+        "--simulate-sent",
+        metavar="EMAIL",
+        help="Mark one eligible CSV address as mock-sent in Neon; no email is sent",
+    )
     args = parser.parse_args()
+
+    if args.simulate_sent and (args.send or args.test_to):
+        parser.error("--simulate-sent cannot be combined with --send or --test-to.")
 
     init_db()
 
@@ -170,12 +179,41 @@ def main() -> int:
             return 1
 
     rows = read_recipients(Path(args.csv))
+
+    if args.simulate_sent:
+        target = args.simulate_sent.strip().lower()
+        matching_row = next((row for row in rows if row["email"] == target), None)
+        if matching_row is None:
+            print(
+                "Refusing simulation: the address must appear as a valid consent=yes row "
+                "in the selected CSV.",
+                file=sys.stderr,
+            )
+            return 2
+
+        result = simulate_email_sent(
+            matching_row["email"],
+            matching_row["consent_date"],
+            matching_row["consent_source"],
+        )
+        if result["changed"]:
+            print(f"SIMULATED: {result['email']} is now marked mock-sent in Neon.")
+        else:
+            print(
+                f"NO CHANGE: {result['email']} already has status '{result['status']}'. "
+                "Existing send history was preserved."
+            )
+        print("MOCK ONLY: no SMTP connection was opened and no email was sent.")
+        print("Run the normal dry run next; this address should appear as previously simulated.")
+        return 0
+
     existing = get_recipient_send_states([row["email"] for row in rows])
     eligible_rows = []
     already_sent_count = 0
     blocked_sending = 0
     blocked_unknown = 0
     blocked_failed = 0
+    blocked_simulated = 0
 
     for row in rows:
         state = existing.get(row["email"])
@@ -189,6 +227,8 @@ def main() -> int:
             blocked_unknown += 1
         elif state["failed"]:
             blocked_failed += 1
+        elif state["simulated"]:
+            blocked_simulated += 1
         else:
             eligible_rows.append(row)
 
@@ -203,6 +243,7 @@ def main() -> int:
     print(f"Currently being processed (will skip): {blocked_sending}")
     print(f"Uncertain delivery — manual review required (will skip): {blocked_unknown}")
     print(f"Previously failed — manual review required (will skip): {blocked_failed}")
+    print(f"Previously simulated (will skip): {blocked_simulated}")
     print(f"Eligible in this run after the daily cap: {len(eligible_rows)}")
     print(f"Successfully sent in previous rolling 24 hours: {already_sent_24h}")
     if not args.send:

@@ -101,6 +101,22 @@ python send_campaign.py --csv recipients.csv --limit 25 --send
 
 The sender checks Neon PostgreSQL before processing each address and compares addresses case-insensitively. A dry run reads the existing history but does not import or update recipient records from the CSV. The first run may apply a schema migration to add send-status fields and backfill them from existing send timestamps/errors. The sender also removes duplicate addresses within the CSV.
 
+To test duplicate protection **without sending an email**, you can mark exactly one valid address from the selected CSV as mock-sent:
+
+```bash
+python send_campaign.py --csv recipients.csv --simulate-sent jhossie.medina@gmail.com
+```
+
+This simulation requires the address to be present as a valid `consent=yes` row in that CSV. It writes `email_send_status='simulated'` and a separate simulation timestamp to Neon. It does not open an SMTP connection, send a message, set `email_sent_at`, or count against the rolling 24-hour send cap. It will not overwrite an address already sent, sending, failed, or uncertain. Re-running the command for the same address is safe and makes no additional change.
+
+Then run a normal dry run:
+
+```bash
+python send_campaign.py --csv recipients.csv
+```
+
+The simulated address should appear under `Previously simulated (will skip)`, and the eligible count should be one lower. The other addresses remain unchanged. Simulations are separate from real sends and appear separately in the admin dashboard. There is intentionally no automatic reset command; do not manually change production send statuses just to repeat this test.
+
 The database stores an `email_send_status` for each recipient:
 
 - `pending`: not yet sent; eligible for processing when the CSV contains valid consent records.
@@ -108,6 +124,7 @@ The database stores an `email_send_status` for each recipient:
 - `sent`: Gmail accepted the message and the database recorded its send time; future runs skip it.
 - `failed`: SMTP definitively refused the recipient; future runs skip it pending review.
 - `unknown`: the connection failed at a point where delivery may already have happened; future runs skip it until Gmail Sent is checked manually.
+- `simulated`: a developer/test-only mock marker; no email was sent, it is excluded from real-send totals and daily caps, and future runs skip it.
 
 Every actual send attempt is recorded in `email_send_attempts`. If the computer or script stops while a recipient is marked `sending`, the record remains blocked rather than risking an accidental duplicate. Check Gmail Sent and the attempt record before making any manual database correction. A connection failure after Gmail accepts a message cannot be made exactly-once by SMTP and PostgreSQL alone, so the script deliberately treats uncertain results conservatively.
 
