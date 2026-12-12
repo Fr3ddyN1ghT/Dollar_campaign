@@ -99,13 +99,25 @@ Optional per-run cap:
 python send_campaign.py --csv recipients.csv --limit 25 --send
 ```
 
-The database records sent timestamps so rerunning the script will not resend messages already marked as sent. If a connection drops after Gmail accepted a message but before the database update, check Sent mail before manually retrying that recipient.
+The sender checks Neon PostgreSQL before processing each address and compares addresses case-insensitively. A dry run reads the existing history but does not import or update recipient records from the CSV. The first run may apply a schema migration to add send-status fields and backfill them from existing send timestamps/errors. The sender also removes duplicate addresses within the CSV.
+
+The database stores an `email_send_status` for each recipient:
+
+- `pending`: not yet sent; eligible for processing when the CSV contains valid consent records.
+- `sending`: claimed by a running sender process; a second process cannot claim the same record.
+- `sent`: Gmail accepted the message and the database recorded its send time; future runs skip it.
+- `failed`: SMTP definitively refused the recipient; future runs skip it pending review.
+- `unknown`: the connection failed at a point where delivery may already have happened; future runs skip it until Gmail Sent is checked manually.
+
+Every actual send attempt is recorded in `email_send_attempts`. If the computer or script stops while a recipient is marked `sending`, the record remains blocked rather than risking an accidental duplicate. Check Gmail Sent and the attempt record before making any manual database correction. A connection failure after Gmail accepts a message cannot be made exactly-once by SMTP and PostgreSQL alone, so the script deliberately treats uncertain results conservatively.
+
+The first run after this update automatically adds the new columns and `email_send_attempts` table to the PostgreSQL database. This is a schema migration; it does not send emails. Existing `email_sent_at` values are migrated to `sent`, and older rows with an error but no sent timestamp are marked `unknown` for manual review.
 
 ## 8. Dashboard
 
 Open `https://YOUR-DOMAIN/stats` and sign in using `ADMIN_USERNAME` and `ADMIN_PASSWORD` from `.env`.
 
-The dashboard shows messages marked sent, YES-link visits, unique clickers, verified completed payments, conversion, gross amount, and PayPal fees when returned by PayPal. The displayed net is before exchange-rate conversion or any bank withdrawal fees.
+The dashboard shows messages marked sent, the counts currently pending/sending/failed/uncertain, YES-link visits, unique clickers, verified completed payments, conversion, gross amount, and PayPal fees when returned by PayPal. The displayed net is before exchange-rate conversion or any bank withdrawal fees.
 
 ## 9. Privacy and data
 

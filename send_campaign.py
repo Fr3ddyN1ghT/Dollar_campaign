@@ -17,7 +17,13 @@ from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 
-from campaign_db import connect, init_db, upsert_recipient
+from campaign_db import (
+    claim_email_send,
+    finish_email_send,
+    get_recipient_send_states,
+    init_db,
+    upsert_recipient,
+)
 
 load_dotenv()
 
@@ -80,6 +86,7 @@ def read_recipients(csv_path: Path) -> list[dict[str, str]]:
         if missing:
             raise ValueError("CSV is missing columns: " + ", ".join(sorted(missing)))
         rows = []
+        seen_emails: set[str] = set()
         for row in reader:
             email = (row.get("email") or "").strip()
             consent = (row.get("consent") or "").strip().lower()
@@ -98,8 +105,13 @@ def read_recipients(csv_path: Path) -> list[dict[str, str]]:
             if not validate_email(email):
                 print(f"SKIP {email or '(blank email)'}: invalid email format")
                 continue
+            normalized_email = email.lower()
+            if normalized_email in seen_emails:
+                print(f"SKIP {normalized_email}: duplicate address in CSV")
+                continue
+            seen_emails.add(normalized_email)
             rows.append({
-                "email": email.lower(),
+                "email": normalized_email,
                 "consent_date": consent_date,
                 "consent_source": consent_source,
             })
@@ -108,14 +120,17 @@ def read_recipients(csv_path: Path) -> list[dict[str, str]]:
 
 def sent_in_last_24h() -> int:
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+    from campaign_db import connect
+
     with connect() as db:
         return db.execute(
             "SELECT COUNT(*) AS value FROM recipients WHERE email_sent_at >= %s", (cutoff,)
         ).fetchone()["value"]
 
 
-def send_one(server: smtplib.SMTP, to_address: str, payment_url: str) -> None:
-    server.send_message(make_message(to_address, payment_url))
+def send_one(server: smtplib.SMTP, to_address: str, payment_url: str) -> dict:
+    """Send one message and return SMTP-refused recipients, if any."""
+    return server.send_message(make_message(to_address, payment_url))
 
 
 def main() -> int:
@@ -128,14 +143,14 @@ def main() -> int:
     args = parser.parse_args()
 
     init_db()
-    if not GMAIL_ADDRESS or not GMAIL_APP_PASSWORD:
-        print("Set GMAIL_ADDRESS and GMAIL_APP_PASSWORD in .env first.", file=sys.stderr)
-        return 2
-    if not REPLY_TO:
-        print("Set REPLY_TO in .env.", file=sys.stderr)
-        return 2
 
     if args.test_to:
+        if not GMAIL_ADDRESS or not GMAIL_APP_PASSWORD:
+            print("Set GMAIL_ADDRESS and GMAIL_APP_PASSWORD in .env first.", file=sys.stderr)
+            return 2
+        if not REPLY_TO:
+            print("Set REPLY_TO in .env.", file=sys.stderr)
+            return 2
         if not validate_email(args.test_to.strip()):
             print("Invalid --test-to address.", file=sys.stderr)
             return 2
@@ -155,29 +170,52 @@ def main() -> int:
             return 1
 
     rows = read_recipients(Path(args.csv))
-    eligible = []
-    not_previously_sent = 0
+    existing = get_recipient_send_states([row["email"] for row in rows])
+    eligible_rows = []
+    already_sent_count = 0
+    blocked_sending = 0
+    blocked_unknown = 0
+    blocked_failed = 0
+
     for row in rows:
-        recipient = upsert_recipient(
-            row["email"], row["consent_date"], row["consent_source"]
-        )
-        if recipient["email_sent_at"] is None:
-            not_previously_sent += 1
-            eligible.append((recipient["id"], recipient["email"], recipient["payment_token"]))
+        state = existing.get(row["email"])
+        if state is None:
+            eligible_rows.append(row)
+        elif state["sent"]:
+            already_sent_count += 1
+        elif state["sending"]:
+            blocked_sending += 1
+        elif state["unknown"]:
+            blocked_unknown += 1
+        elif state["failed"]:
+            blocked_failed += 1
+        else:
+            eligible_rows.append(row)
 
     already_sent_24h = sent_in_last_24h()
     remaining_today = max(0, DAILY_CAP - already_sent_24h)
     if args.limit is not None:
         remaining_today = min(remaining_today, max(0, args.limit))
-    eligible = eligible[:remaining_today]
+    eligible_rows = eligible_rows[:remaining_today]
 
-    print(f"Opted-in valid rows in CSV: {len(rows)}")
-    print(f"Not previously sent: {not_previously_sent}")
-    print(f"Eligible to send in this run: {len(eligible)}")
-    print(f"Already sent in previous rolling 24 hours: {already_sent_24h}")
+    print(f"Valid CSV opt-in rows (consent=yes): {len(rows)}")
+    print(f"Already sent previously (will skip): {already_sent_count}")
+    print(f"Currently being processed (will skip): {blocked_sending}")
+    print(f"Uncertain delivery — manual review required (will skip): {blocked_unknown}")
+    print(f"Previously failed — manual review required (will skip): {blocked_failed}")
+    print(f"Eligible in this run after the daily cap: {len(eligible_rows)}")
+    print(f"Successfully sent in previous rolling 24 hours: {already_sent_24h}")
     if not args.send:
-        print("DRY RUN ONLY. No emails were sent. Add --send to send the eligible messages.")
+        print("DRY RUN ONLY. No campaign emails were sent, and CSV recipients were not imported or updated.")
+        print("The first run may apply a database schema migration to add and backfill send-status fields.")
         return 0
+
+    if not GMAIL_ADDRESS or not GMAIL_APP_PASSWORD:
+        print("Set GMAIL_ADDRESS and GMAIL_APP_PASSWORD in .env first.", file=sys.stderr)
+        return 2
+    if not REPLY_TO:
+        print("Set REPLY_TO in .env.", file=sys.stderr)
+        return 2
 
     parsed_base = urlparse(BASE_URL)
     if parsed_base.scheme != "https" or parsed_base.hostname in {"localhost", "127.0.0.1", "0.0.0.0"}:
@@ -189,45 +227,74 @@ def main() -> int:
     if PAYPAL_MODE != "live" and not args.allow_sandbox:
         print("Refusing to send: PAYPAL_MODE is sandbox. For a real campaign, configure live PayPal credentials. For a test-only list, add --allow-sandbox.", file=sys.stderr)
         return 2
-    if not eligible:
+    if not eligible_rows:
         print("Nothing to send.")
         return 0
 
     sent_count = 0
     failed_count = 0
+    unknown_count = 0
+    skipped_claim_count = 0
     try:
         with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=30) as server:
             server.ehlo()
             server.starttls(context=ssl.create_default_context())
             server.ehlo()
             server.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
-            for recipient_id, address, payment_token in eligible:
+            for row in eligible_rows:
+                recipient = upsert_recipient(
+                    row["email"], row["consent_date"], row["consent_source"]
+                )
+                recipient_id = recipient["id"]
+                address = recipient["email"]
+                payment_token = recipient["payment_token"]
+
+                # Claim in PostgreSQL before sending. Concurrent script
+                # instances cannot both claim the same pending recipient.
+                attempt_id = claim_email_send(recipient_id)
+                if attempt_id is None:
+                    skipped_claim_count += 1
+                    print(f"SKIP {address}: another run already claimed or processed this address")
+                    continue
+
                 payment_url = f"{BASE_URL}/pay/{payment_token}"
                 try:
-                    send_one(server, address, payment_url)
-                    sent_at = datetime.now(timezone.utc).isoformat()
-                    with connect() as db:
-                        db.execute(
-                            "UPDATE recipients SET email_sent_at = %s, last_error = NULL WHERE id = %s AND email_sent_at IS NULL",
-                            (sent_at, recipient_id),
-                        )
-                    sent_count += 1
-                    print(f"SENT {address}")
-                except smtplib.SMTPException as exc:
+                    refused = send_one(server, address, payment_url)
+                    if refused:
+                        details = str(refused)[:500]
+                        finish_email_send(recipient_id, attempt_id, "failed", details)
+                        failed_count += 1
+                        print(f"FAILED {address}: SMTP refused the recipient: {details}", file=sys.stderr)
+                    else:
+                        finish_email_send(recipient_id, attempt_id, "sent")
+                        sent_count += 1
+                        print(f"SENT {address}")
+                except smtplib.SMTPRecipientsRefused as exc:
+                    details = str(exc)[:500]
+                    finish_email_send(recipient_id, attempt_id, "failed", details)
                     failed_count += 1
-                    with connect() as db:
-                        db.execute(
-                            "UPDATE recipients SET last_error = %s WHERE id = %s",
-                            (str(exc)[:500], recipient_id),
-                        )
-                    print(f"FAILED {address}: {exc}", file=sys.stderr)
+                    print(f"FAILED {address}: {details}", file=sys.stderr)
+                except (smtplib.SMTPException, OSError) as exc:
+                    # A dropped connection can happen after the server accepted
+                    # the message. Mark it unknown and block automatic retries.
+                    details = str(exc)[:500]
+                    finish_email_send(recipient_id, attempt_id, "unknown", details)
+                    unknown_count += 1
+                    print(
+                        f"UNKNOWN {address}: delivery may or may not have completed; check Gmail Sent before taking action. {details}",
+                        file=sys.stderr,
+                    )
+                    break
                 time.sleep(SEND_INTERVAL)
     except (smtplib.SMTPException, OSError) as exc:
         print(f"Gmail connection/login error: {exc}", file=sys.stderr)
         return 1
 
-    print(f"Finished. Sent: {sent_count}; failed: {failed_count}.")
-    return 0 if failed_count == 0 else 1
+    print(
+        f"Finished. Sent: {sent_count}; failed: {failed_count}; "
+        f"unknown delivery outcomes: {unknown_count}; skipped due to concurrent claim: {skipped_claim_count}."
+    )
+    return 0 if failed_count == 0 and unknown_count == 0 else 1
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import secrets
+from datetime import datetime, timezone
 from typing import Any
 
 import psycopg
@@ -50,6 +51,43 @@ def init_db() -> None:
         )
         """,
         """
+        ALTER TABLE recipients
+        ADD COLUMN IF NOT EXISTS email_send_status TEXT NOT NULL DEFAULT 'pending'
+        """,
+        """
+        ALTER TABLE recipients
+        ADD COLUMN IF NOT EXISTS email_send_started_at TIMESTAMPTZ
+        """,
+        """
+        ALTER TABLE recipients
+        ADD COLUMN IF NOT EXISTS email_send_attempt_count INTEGER NOT NULL DEFAULT 0
+        """,
+        """
+        UPDATE recipients
+        SET email_send_status = 'sent'
+        WHERE email_sent_at IS NOT NULL AND email_send_status <> 'sent'
+        """,
+        """
+        UPDATE recipients
+        SET email_send_status = 'unknown'
+        WHERE email_sent_at IS NULL
+          AND last_error IS NOT NULL
+          AND email_send_status = 'pending'
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_recipients_email_lower ON recipients(LOWER(email))",
+        """
+        CREATE TABLE IF NOT EXISTS email_send_attempts (
+            id BIGSERIAL PRIMARY KEY,
+            recipient_id BIGINT NOT NULL REFERENCES recipients(id),
+            status TEXT NOT NULL CHECK (status IN ('sending', 'sent', 'failed', 'unknown')),
+            error_message TEXT,
+            started_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            completed_at TIMESTAMPTZ
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_email_send_attempts_recipient ON email_send_attempts(recipient_id, started_at)",
+        "CREATE INDEX IF NOT EXISTS idx_recipients_send_status ON recipients(email_send_status)",
+        """
         CREATE TABLE IF NOT EXISTS clicks (
             id BIGSERIAL PRIMARY KEY,
             recipient_id BIGINT NOT NULL REFERENCES recipients(id),
@@ -91,28 +129,158 @@ def init_db() -> None:
 
 
 def upsert_recipient(email: str, consent_date: str, consent_source: str) -> dict[str, Any]:
-    """Insert a consented recipient or refresh consent metadata without resetting send status."""
+    """Save a CSV row marked consent=yes without resetting its send history.
+
+    The caller must validate the consent evidence before calling this function.
+    Email matching is case-insensitive, including rows created by older versions.
+    """
     normalized_email = email.strip().lower()
     token = secrets.token_urlsafe(32)
     with connect() as db:
-        db.execute(
-            """
-            INSERT INTO recipients
-                (email, consent, consent_date, consent_source, payment_token)
-            VALUES (%s, 1, %s, %s, %s)
-            ON CONFLICT (email) DO UPDATE SET
-                consent = 1,
-                consent_date = EXCLUDED.consent_date,
-                consent_source = EXCLUDED.consent_source
-            """,
-            (normalized_email, consent_date, consent_source, token),
-        )
         row = db.execute(
-            "SELECT * FROM recipients WHERE email = %s", (normalized_email,)
+            "SELECT * FROM recipients WHERE LOWER(email) = %s ORDER BY id LIMIT 1 FOR UPDATE",
+            (normalized_email,),
         ).fetchone()
-        if row is None:  # Defensive: the upsert above should always return a row.
+        if row is not None:
+            db.execute(
+                """
+                UPDATE recipients
+                SET consent = 1, consent_date = %s, consent_source = %s
+                WHERE id = %s
+                """,
+                (consent_date, consent_source, row["id"]),
+            )
+            row = db.execute(
+                "SELECT * FROM recipients WHERE id = %s", (row["id"],)
+            ).fetchone()
+        else:
+            row = db.execute(
+                """
+                INSERT INTO recipients
+                    (email, consent, consent_date, consent_source, payment_token)
+                VALUES (%s, 1, %s, %s, %s)
+                ON CONFLICT (email) DO UPDATE SET
+                    consent = 1,
+                    consent_date = EXCLUDED.consent_date,
+                    consent_source = EXCLUDED.consent_source
+                RETURNING *
+                """,
+                (normalized_email, consent_date, consent_source, token),
+            ).fetchone()
+        if row is None:
             raise RuntimeError("Could not retrieve the recipient after saving it.")
         return row
+
+
+def get_recipient_send_states(emails: list[str]) -> dict[str, dict[str, Any]]:
+    """Return case-insensitive send state for existing addresses without inserting rows."""
+    normalized = sorted({email.strip().lower() for email in emails if email.strip()})
+    if not normalized:
+        return {}
+
+    result: dict[str, dict[str, Any]] = {}
+    with connect() as db:
+        rows = db.execute(
+            """
+            SELECT id, email, payment_token, email_sent_at, email_send_status
+            FROM recipients
+            WHERE LOWER(email) = ANY(%s)
+            ORDER BY id
+            """,
+            (normalized,),
+        ).fetchall()
+
+    for row in rows:
+        key = row["email"].strip().lower()
+        state = result.setdefault(key, {
+            "id": row["id"],
+            "email": row["email"],
+            "payment_token": row["payment_token"],
+            "sent": False,
+            "sending": False,
+            "unknown": False,
+            "failed": False,
+        })
+        status = row["email_send_status"] or "pending"
+        state["sent"] = state["sent"] or row["email_sent_at"] is not None or status == "sent"
+        state["sending"] = state["sending"] or status == "sending"
+        state["unknown"] = state["unknown"] or status == "unknown"
+        state["failed"] = state["failed"] or status == "failed"
+    return result
+
+
+def claim_email_send(recipient_id: int) -> int | None:
+    """Atomically claim a pending recipient; a second sender cannot claim it."""
+    with connect() as db:
+        row = db.execute(
+            """
+            UPDATE recipients
+            SET email_send_status = 'sending',
+                email_send_started_at = CURRENT_TIMESTAMP,
+                email_send_attempt_count = email_send_attempt_count + 1
+            WHERE id = %s
+              AND consent = 1
+              AND email_sent_at IS NULL
+              AND email_send_status = 'pending'
+            RETURNING id
+            """,
+            (recipient_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        attempt = db.execute(
+            """
+            INSERT INTO email_send_attempts (recipient_id, status)
+            VALUES (%s, 'sending')
+            RETURNING id
+            """,
+            (recipient_id,),
+        ).fetchone()
+        return attempt["id"]
+
+
+def finish_email_send(
+    recipient_id: int,
+    attempt_id: int,
+    status: str,
+    error_message: str | None = None,
+) -> None:
+    """Record a terminal result. 'unknown' is blocked from automatic retries."""
+    if status not in {"sent", "failed", "unknown"}:
+        raise ValueError("Invalid terminal email-send status.")
+
+    with connect() as db:
+        if status == "sent":
+            db.execute(
+                """
+                UPDATE recipients
+                SET email_send_status = 'sent',
+                    email_sent_at = %s,
+                    email_send_started_at = NULL,
+                    last_error = NULL
+                WHERE id = %s AND email_send_status = 'sending'
+                """,
+                (datetime.now(timezone.utc).isoformat(), recipient_id),
+            )
+        else:
+            db.execute(
+                """
+                UPDATE recipients
+                SET email_send_status = %s,
+                    email_send_started_at = NULL,
+                    last_error = %s
+                WHERE id = %s AND email_send_status = 'sending'
+                """,
+                (status, (error_message or status)[:500], recipient_id),
+            )
+        db.execute(
+            """
+            UPDATE email_send_attempts
+            SET status = %s, error_message = %s, completed_at = CURRENT_TIMESTAMP
+            WHERE id = %s AND recipient_id = %s
+            """,
+            (status, (error_message or None)[:500] if error_message else None, attempt_id, recipient_id),
+        )
 
 
 def recipient_has_paid(recipient_id: int) -> bool:
@@ -201,6 +369,14 @@ def stats() -> dict[str, Any]:
         payment_count = db.execute(
             "SELECT COUNT(*) AS value FROM payments"
         ).fetchone()["value"]
+        status_rows = db.execute(
+            "SELECT email_send_status, COUNT(*) AS value FROM recipients GROUP BY email_send_status"
+        ).fetchall()
+        email_status_counts = {
+            status: 0 for status in ("pending", "sending", "sent", "failed", "unknown")
+        }
+        for row in status_rows:
+            email_status_counts[row["email_send_status"] or "pending"] = row["value"]
         totals = db.execute(
             """
             SELECT
@@ -214,6 +390,7 @@ def stats() -> dict[str, Any]:
         ).fetchall()
         return {
             "sent": sent,
+            "email_status_counts": email_status_counts,
             "clicks": click_count,
             "unique_clickers": unique_clickers,
             "payments": payment_count,
