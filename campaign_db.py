@@ -148,6 +148,17 @@ def init_db() -> None:
             received_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
         )
         """,
+        """
+        CREATE TABLE IF NOT EXISTS hosted_link_payments (
+            capture_id TEXT PRIMARY KEY,
+            paypal_order_id TEXT,
+            invoice_id TEXT,
+            amount TEXT NOT NULL,
+            currency TEXT NOT NULL,
+            paypal_fee TEXT,
+            paid_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """,
         "CREATE INDEX IF NOT EXISTS idx_clicks_recipient ON clicks(recipient_id)",
         "CREATE INDEX IF NOT EXISTS idx_recipients_sent ON recipients(email_sent_at)",
     )
@@ -498,6 +509,38 @@ def update_order_status(order_id: str, status: str) -> None:
         )
 
 
+def payment_order_exists(order_id: str) -> bool:
+    """Return whether an order belongs to this app's recipient-specific checkout."""
+    with connect() as db:
+        return db.execute(
+            "SELECT 1 FROM payment_orders WHERE paypal_order_id = %s",
+            (order_id,),
+        ).fetchone() is not None
+
+
+def save_hosted_link_payment(
+    *,
+    capture_id: str,
+    order_id: str | None,
+    invoice_id: str | None,
+    amount: str,
+    currency: str,
+    paypal_fee: str | None = None,
+) -> bool:
+    """Save a verified hosted Payment Link capture without recipient attribution."""
+    with connect() as db:
+        cursor = db.execute(
+            """
+            INSERT INTO hosted_link_payments
+                (capture_id, paypal_order_id, invoice_id, amount, currency, paypal_fee)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            ON CONFLICT (capture_id) DO NOTHING
+            """,
+            (capture_id, order_id, invoice_id, amount, currency, paypal_fee),
+        )
+        return cursor.rowcount == 1
+
+
 def save_payment(
     *,
     order_id: str,
@@ -542,6 +585,9 @@ def stats() -> dict[str, Any]:
         payment_count = db.execute(
             "SELECT COUNT(*) AS value FROM payments"
         ).fetchone()["value"]
+        hosted_link_payment_count = db.execute(
+            "SELECT COUNT(*) AS value FROM hosted_link_payments"
+        ).fetchone()["value"]
         status_rows = db.execute(
             "SELECT email_send_status, COUNT(*) AS value FROM recipients GROUP BY email_send_status"
         ).fetchall()
@@ -557,7 +603,11 @@ def stats() -> dict[str, Any]:
                 COALESCE(SUM(amount::numeric), 0) AS gross,
                 COALESCE(SUM(COALESCE(paypal_fee, '0')::numeric), 0) AS fees,
                 currency
-            FROM payments
+            FROM (
+                SELECT amount, currency, paypal_fee FROM payments
+                UNION ALL
+                SELECT amount, currency, paypal_fee FROM hosted_link_payments
+            ) AS all_payments
             GROUP BY currency
             ORDER BY currency
             """
@@ -569,5 +619,7 @@ def stats() -> dict[str, Any]:
             "clicks": click_count,
             "unique_clickers": unique_clickers,
             "payments": payment_count,
+            "hosted_link_payments": hosted_link_payment_count,
+            "total_verified_payments": payment_count + hosted_link_payment_count,
             "totals": [dict(row) for row in totals],
         }

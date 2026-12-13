@@ -6,6 +6,7 @@ import secrets
 from decimal import Decimal
 from html import escape
 from typing import Any
+from urllib.parse import urlparse
 
 import requests
 from dotenv import load_dotenv
@@ -20,6 +21,8 @@ from campaign_db import (
     recipient_has_paid,
     save_order,
     save_payment,
+    payment_order_exists,
+    save_hosted_link_payment,
     stats as get_stats,
     update_order_status,
 )
@@ -33,6 +36,8 @@ PAYPAL_MODE = os.getenv("PAYPAL_MODE", "sandbox").lower()
 PAYPAL_CLIENT_ID = os.getenv("PAYPAL_CLIENT_ID", "")
 PAYPAL_CLIENT_SECRET = os.getenv("PAYPAL_CLIENT_SECRET", "")
 PAYPAL_WEBHOOK_ID = os.getenv("PAYPAL_WEBHOOK_ID", "")
+PAYPAL_CHECKOUT_MODE = os.getenv("PAYPAL_CHECKOUT_MODE", "orders_api").strip().lower()
+PAYPAL_PAYMENT_LINK = os.getenv("PAYPAL_PAYMENT_LINK", "").strip()
 BASE_URL = os.getenv("BASE_URL", "http://127.0.0.1:8000").rstrip("/")
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin")
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
@@ -110,6 +115,28 @@ def start_payment(payment_token: str):
 
     # Count a click when the unique YES link is opened.
     mark_click(recipient["id"])
+
+    if PAYPAL_CHECKOUT_MODE == "hosted_link":
+        if not PAYPAL_PAYMENT_LINK:
+            raise HTTPException(
+                status_code=503,
+                detail="PayPal hosted Payment Link is not configured.",
+            )
+        parsed_link = urlparse(PAYPAL_PAYMENT_LINK)
+        if (
+            parsed_link.scheme != "https"
+            or parsed_link.hostname not in {"paypal.com", "www.paypal.com"}
+            or not parsed_link.path.startswith("/ncp/payment/")
+        ):
+            raise HTTPException(
+                status_code=500,
+                detail="PAYPAL_PAYMENT_LINK must be a PayPal hosted Payment Link URL.",
+            )
+        return RedirectResponse(PAYPAL_PAYMENT_LINK, status_code=303)
+
+    if PAYPAL_CHECKOUT_MODE != "orders_api":
+        raise HTTPException(status_code=500, detail="Invalid PAYPAL_CHECKOUT_MODE setting.")
+
     if recipient_has_paid(recipient["id"]):
         return page("Thank you!", "Your contribution has already been recorded. No second payment is needed.")
 
@@ -146,6 +173,16 @@ def start_payment(payment_token: str):
         return page("Payment unavailable", "PayPal could not start checkout. Please try again later.")
     except (KeyError, RuntimeError):
         return page("Payment unavailable", "The payment page could not be created. Please try again later.")
+
+
+@app.get("/paypal/no-code-return")
+def paypal_no_code_return():
+    """Display a neutral return page; only a verified webhook confirms payment."""
+    return page(
+        "Thanks for visiting PayPal",
+        "PayPal will securely notify the campaign when a payment is confirmed. "
+        "This return page alone is not proof that a payment was completed.",
+    )
 
 
 @app.get("/paypal/return")
@@ -228,17 +265,42 @@ async def paypal_webhook(request: Request):
             ).fetchone()
         if inserted:
             resource = event.get("resource", {})
-            order_id = resource.get("supplementary_data", {}).get("related_ids", {}).get("order_id")
-            if order_id:
-                amount = resource.get("amount", {})
-                fee = resource.get("seller_receivable_breakdown", {}).get("paypal_fee", {}).get("value")
-                save_payment(
-                    order_id=order_id,
-                    capture_id=resource["id"],
-                    amount=str(amount.get("value", PRICE_USD)),
-                    currency=str(amount.get("currency_code", "USD")),
-                    paypal_fee=str(fee) if fee is not None else None,
-                )
+            related_ids = resource.get("supplementary_data", {}).get("related_ids", {})
+            order_id = related_ids.get("order_id")
+            amount = resource.get("amount", {})
+            amount_value = str(amount.get("value", ""))
+            currency = str(amount.get("currency_code", ""))
+            fee = resource.get("seller_receivable_breakdown", {}).get("paypal_fee", {}).get("value")
+            capture_id = resource.get("id")
+
+            # This campaign link is configured for exactly USD 1.00. Ignore
+            # unrelated captures that may be sent to the same REST app webhook.
+            try:
+                is_campaign_amount = currency == "USD" and Decimal(amount_value) == Decimal(PRICE_USD)
+            except Exception:
+                is_campaign_amount = False
+
+            if capture_id and is_campaign_amount:
+                if order_id and payment_order_exists(order_id):
+                    save_payment(
+                        order_id=order_id,
+                        capture_id=capture_id,
+                        amount=amount_value,
+                        currency=currency,
+                        paypal_fee=str(fee) if fee is not None else None,
+                    )
+                else:
+                    # PayPal Payment Links use a shared checkout URL; the
+                    # capture is verifiable but cannot be attributed to one
+                    # of this campaign's recipient tokens.
+                    save_hosted_link_payment(
+                        capture_id=capture_id,
+                        order_id=order_id,
+                        invoice_id=resource.get("invoice_id"),
+                        amount=amount_value,
+                        currency=currency,
+                        paypal_fee=str(fee) if fee is not None else None,
+                    )
     return {"received": True}
 
 
@@ -257,8 +319,10 @@ def dashboard(_: str = Depends(require_admin)):
     <p><b>Email send status:</b> pending {data['email_status_counts']['pending']} · sending {data['email_status_counts']['sending']} · accepted by Gmail {data['email_status_counts']['sent']} · failed {data['email_status_counts']['failed']} · uncertain {data['email_status_counts']['unknown']} · bounced {data['email_status_counts']['bounced']} · deferred {data['email_status_counts']['deferred']} · simulated {data['email_status_counts']['simulated']}</p>
     <p><b>Bounce mailbox events:</b> permanent bounces {data['bounce_event_counts']['bounced']} · temporary deferrals {data['bounce_event_counts']['deferred']} · other failures {data['bounce_event_counts']['failed']} · unmatched reports {data['bounce_event_counts']['unmatched']} · ignored {data['bounce_event_counts']['ignored']}</p>
     <p><b>YES-link visits:</b> {data['clicks']} ({data['unique_clickers']} unique recipients)</p>
-    <p><b>Verified payments:</b> {data['payments']}</p>
-    <p><b>Click-to-payment conversion:</b> {rate:.1f}%</p>
+    <p><b>Verified payments (total):</b> {data['total_verified_payments']}</p>
+    <p><b>Recipient-linked payments (Orders API):</b> {data['payments']}</p>
+    <p><b>Hosted Payment Link payments (not attributable to an individual recipient):</b> {data['hosted_link_payments']}</p>
+    <p><b>Click-to-payment conversion (recipient-linked only):</b> {rate:.1f}%</p>
     <h2>Confirmed payments</h2>
     <table border='1' cellpadding='8' cellspacing='0'><tr><th>Currency</th><th>Gross</th><th>PayPal fees reported</th><th>Net before FX</th></tr>{money_rows}</table>
     <p style='color:#666'>Clicks are link visits, not proof that a human read the email. PayPal fees may not be available on every capture record.</p>

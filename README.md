@@ -1,6 +1,6 @@
 # The $1 social donation — Gmail + PayPal
 
-This project sends individual one-time emails through Gmail, records visits to each recipient's unique YES button, and records completed PayPal checkout payments.
+This project sends one-time emails through Gmail and records visits to each recipient's unique YES link. PayPal checkout can use either the existing recipient-specific Orders API flow or a PayPal-hosted no-code Payment Link. Hosted Payment Link payments are verified by webhook and counted in campaign totals, but cannot be assigned to an individual recipient when all recipients use one shared link.
 
 ## Important before sending
 
@@ -50,6 +50,31 @@ pip install -r requirements.txt
 4. After deploying the app on HTTPS, create a webhook for `PAYMENT.CAPTURE.COMPLETED` pointing to `https://YOUR-DOMAIN/paypal/webhook` and put its webhook ID in `PAYPAL_WEBHOOK_ID`.
 5. The app also confirms payments by capturing the order after PayPal redirects back. The webhook is a second confirmation path.
 6. PayPal says a Business account is needed to go live and to test integrations outside the United States. Check your South African account's eligibility before planning a live launch.
+
+### 4A. Use a PayPal no-code Payment Link (hosted checkout)
+
+PayPal's South Africa Business site offers Payment Links. Create one fixed-price link in the PayPal Business dashboard:
+
+1. Sign in to your PayPal Business account.
+2. Open **Pay & Get Paid → Create Payment Links and Buttons** (the exact menu wording can vary by account).
+3. Create a Payment Link with a clear description such as **One-time voluntary $1 contribution**.
+4. Choose a fixed price of **USD 1.00** (not customer-set pricing), disable shipping/quantity choices if offered, and build the link.
+5. Copy the PayPal-hosted link. It should be a PayPal URL under `/ncp/payment/`.
+6. In the link's confirmation settings, enable Auto-return and set the return URL to `https://YOUR-DOMAIN/paypal/no-code-return` if that option is available.
+7. In your local `.env` and Render environment, set:
+
+   ```dotenv
+   PAYPAL_CHECKOUT_MODE=hosted_link
+   PAYPAL_PAYMENT_LINK=https://www.paypal.com/ncp/payment/YOUR_LINK_ID
+   PAYPAL_MODE=live
+   ```
+
+8. Keep the Live REST Client ID, Client Secret, and the webhook ID configured. They are still used to verify PayPal webhook signatures. Confirm that the Live webhook listens for `PAYMENT.CAPTURE.COMPLETED` at `https://YOUR-DOMAIN/paypal/webhook`.
+9. Redeploy on Render. Opening a valid campaign URL at `/pay/RECIPIENT_TOKEN` should redirect to the PayPal-hosted Payment Link.
+
+**Important limitation of no-code links:** one shared PayPal Payment Link does not carry the private recipient token into the PayPal payment. The site can count that recipient's link visit, and the webhook can count a verified USD 1.00 capture, but the payment cannot reliably be matched to a particular recipient. The app therefore cannot show which recipient paid or enforce one payment per recipient in this mode. The dashboard separates recipient-linked API payments from shared hosted-link payments. PayPal's guide describes an Invoice ID input for customer-set-price links; that is not a substitute for a fixed-price, prefilled recipient identifier. If per-recipient attribution and duplicate protection are required, use `PAYPAL_CHECKOUT_MODE=orders_api` instead.
+
+The no-code return page is only a thank-you page. A return/redirect is not proof of payment; only a signature-verified `PAYMENT.CAPTURE.COMPLETED` webhook is counted. Do not make a live payment just to test the redirect. You can open the link and stop before checkout confirmation to confirm that the redirect works, but the live webhook/payment path remains untested until PayPal sends a real completed-payment event.
 
 ## 5. Prepare the CSV
 
