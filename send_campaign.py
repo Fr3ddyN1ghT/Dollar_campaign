@@ -62,7 +62,7 @@ def make_message(to_address: str, payment_url: str) -> EmailMessage:
     safe_url = payment_url.replace("&", "&amp;").replace('"', "%22")
     safe_name = (SENDER_NAME.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
     html = f"""<!doctype html><html><body style="font-family:Arial,sans-serif;line-height:1.6;color:#222;max-width:560px;margin:24px auto;padding:20px">
-    <h2>Can I have a dollar?</h2>
+    <h2></h2>
     <p>Hi,</p>
     <p>Can I have a dollar?</p>
     <p style="text-align:center;margin:32px 0"><a href="{safe_url}" style="background:#0070ba;color:#fff;padding:14px 24px;text-decoration:none;border-radius:6px;font-weight:bold;display:inline-block">YES — GIVE $1</a></p>
