@@ -64,7 +64,7 @@ def make_message(to_address: str, payment_url: str) -> EmailMessage:
     html = f"""<!doctype html><html><body style="font-family:Arial,sans-serif;line-height:1.6;color:#222;max-width:560px;margin:24px auto;padding:20px">
 
     <p>Hi,</p>
-    <p>Can I please get a dollar??</p>
+    <p>Can I please get a dollar?</p>
     <p>I really want to go watch the new Avengers movie, but I’m broke. 😅</p>
     <p style="text-align:center;margin:32px 0"><a href="{safe_url}" style="background:#0070ba;color:#fff;padding:14px 24px;text-decoration:none;border-radius:6px;font-weight:bold;display:inline-block">YES — GIVE $1</a></p>
     <p>Thank you,<br>{safe_name}</p>
